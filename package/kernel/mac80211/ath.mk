@@ -89,23 +89,7 @@ config-$(call config_package,ar5523) += AR5523
 config-$(call config_package,wil6210) += WIL6210
 
 define KernelPackage/ath/config
-	config ATH_USER_REGD
-		bool "Allow Atheros drivers to process user regulatory hints"
-		depends on PACKAGE_kmod-ath || PACKAGE_kmod-ath11k
-		default y
-		help
-		  Enable country changes on self-managed radios such as ath11k.
-		  The firmware supplies the regulatory rules for these radios.
-		  For drivers using ath.ko this also enables the user regulatory
-		  domain instead of enforcing the EEPROM domain.
-
   if PACKAGE_kmod-ath
-	config PACKAGE_ATH_DEBUG
-		bool "Atheros wireless debugging"
-		help
-		  Say Y, if you want to debug atheros wireless drivers.
-		  Only ath9k & ath10k & ath11k make use of this.
-
 	config PACKAGE_ATH_DFS
 		bool "Enable DFS support"
 		default y
@@ -114,13 +98,6 @@ define KernelPackage/ath/config
 		  channels in Europe, US, and Japan.
 
 		  Select this option if you want to use such channels.
-
-	config PACKAGE_ATH_SPECTRAL
-		bool "Atheros spectral scan support"
-		depends on PACKAGE_ATH_DEBUG
-		select KERNEL_RELAY
-		help
-		  Say Y to enable access to the FFT/spectral data via debugfs.
 
 	config PACKAGE_ATH_DYNACK
 		bool "Enable Dynack support"
@@ -132,7 +109,33 @@ define KernelPackage/ath/config
 		  or by sending the NL80211_ATTR_WIPHY_DYN_ACK flag to mac80211 driver using netlink.
 
 		  Select this option if you want to enable this feature
+  endif
 
+	config ATH_USER_REGD
+		bool "Allow Atheros drivers to process user regulatory hints"
+		depends on PACKAGE_kmod-ath || PACKAGE_kmod-ath11k
+		default y
+		help
+		  Enable country changes on self-managed radios such as ath11k.
+		  The firmware supplies the regulatory rules for these radios.
+		  For drivers using ath.ko this also enables the user regulatory
+		  domain instead of enforcing the EEPROM domain.
+
+  if PACKAGE_kmod-ath || PACKAGE_kmod-ath11k || PACKAGE_kmod-ath12k
+	config PACKAGE_ATH_DEBUG
+		bool "Atheros wireless debugging"
+		help
+		  Say Y, if you want to debug atheros wireless drivers.
+		  Only ath9k, ath10k, ath11k & ath12k make use of this.
+  endif
+
+  if PACKAGE_kmod-ath || PACKAGE_kmod-ath11k
+	config PACKAGE_ATH_SPECTRAL
+		bool "Atheros spectral scan support"
+		depends on PACKAGE_ATH_DEBUG
+		select KERNEL_RELAY
+		help
+		  Say Y to enable access to the FFT/spectral data via debugfs.
   endif
 endef
 
