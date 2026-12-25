@@ -1,0 +1,289 @@
+From: huangwl <huangwl@happeny.to>
+Date: Mon, 21 Dec 2026 23:30:00 +0800
+Subject: wifi: ath11k: replace AP group keys in place and reinstall active GTK only
+
+Commit 97acb0259cc9 ("wifi: ath11k: fix group data packet drops during
+rekey") stopped ath11k from sending WMI_VDEV_INSTALL_KEY(WMI_CIPHER_NONE)
+before SET_KEY during GTK rekeys while stations are associated, but left
+the clear-then-install sequence enabled whenever an AP has zero associated
+stations (`is_ap_with_no_sta`) to handle a Secure-to-Open transition
+without a vdev restart.
+
+On an AP that sits idle across periodic GTK rotations (for example
+overnight with default 24 h `wpa_group_rekey`), every idle rekey still
+sends DISABLE_KEY immediately followed by SET_KEY for the rotated key
+index, exposing the AP to the same firmware clear/install race on
+WLAN.HK.2.12 firmware.
+
+In addition, two bugs in the idle-rekey recovery path compound the issue:
+1. `ath11k_set_group_keys()` iterates over all `peer->keys[]` slots in
+   ascending index order instead of reinstalling only the active group key
+   (`peer->mcast_keyidx`), reinstalling the previously retired GTK slot
+   alongside the active one when the first station connects. It also looks
+   up the AP self-peer by `arvif->bssid` instead of `arvif->vif->addr` and
+   dereferences `peer->keys[]` after dropping `ab->base_lock`.
+2. On DISABLE_KEY, `ath11k_mac_op_set_key()` unconditionally clears
+   `peer->mcast_keyidx` (and `peer->ucast_keyidx`) to 0 even when disabling
+   an older non-active key slot.
+
+Fix all three issues:
+- Defer AP group key DISABLE_KEY in hardware crypto mode (matching the
+  pairwise key in-place replacement path) even when `num_stations == 0`,
+  so idle GTK rekeys overwrite the slot in place without sending
+  WMI_CIPHER_NONE.
+- Record pending group key clears (slot bitmap, keylen, and cipher) on
+  `struct ath11k_vif`, clearing each bit when a replacement SET_KEY
+  overwrites that slot. If all group keys are removed for a Secure-to-Open
+  transition without a vdev restart, flush the pending DISABLE_KEY calls
+  once an open beacon (no RSN/WPA IE) is configured or before the first
+  station associates.
+- Fix `ath11k_set_group_keys()` to look up the AP self-peer via
+  `arvif->vif->addr`, read the active `peer->keys[peer->mcast_keyidx]`
+  under `ab->base_lock`, and reinstall only that active group key.
+- Only zero `peer->ucast_keyidx` / `peer->mcast_keyidx` on DISABLE_KEY
+  when the disabled key matches that active index.
+
+Signed-off-by: huangwl <huangwl@happeny.to>
+
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -419,6 +419,13 @@ struct ath11k_vif {
+ 	struct ath11k_rekey_data rekey_data;
+ 	u32 num_stations;
+ 	bool reinstall_group_keys;
++	/* AP group keys mac80211 removed but the firmware still holds,
++	 * overwritten in place by the next SET_KEY or cleared once no
++	 * group keys remain on the BSS. Protected by ar->conf_mutex.
++	 */
++	u8 gtk_clear_pending;
++	u8 gtk_clear_keylen[WMI_MAX_KEY_INDEX + 1];
++	u32 gtk_clear_cipher[WMI_MAX_KEY_INDEX + 1];
+ 
+ 	struct ath11k_reg_tpc_power_info reg_tpc_info;
+ 
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -257,6 +257,8 @@ static const u32 ath11k_smps_map[] = {
+ 	[WLAN_HT_CAP_SM_PS_DISABLED] = WMI_PEER_SMPS_PS_NONE,
+ };
+ 
++static int ath11k_mac_clear_pending_gtks(struct ath11k_vif *arvif);
++
+ enum nl80211_he_ru_alloc ath11k_mac_phy_he_ru_to_nl80211_he_ru_alloc(u16 ru_phy)
+ {
+ 	enum nl80211_he_ru_alloc ret;
+@@ -3656,6 +3658,11 @@ static void ath11k_mac_op_bss_info_changed(struct ieee80211_hw *hw,
+ 		}
+ 	}
+ 
++	if ((changed & (BSS_CHANGED_BEACON | BSS_CHANGED_BEACON_ENABLED)) &&
++	    arvif->is_up && arvif->gtk_clear_pending &&
++	    !arvif->rsnie_present && !arvif->wpaie_present)
++		ath11k_mac_clear_pending_gtks(arvif);
++
+ 	if (changed & BSS_CHANGED_ERP_CTS_PROT) {
+ 		u32 cts_prot;
+ 
+@@ -4481,33 +4488,100 @@ static int ath11k_set_group_keys(struct ath11k_vif *arvif)
+ {
+ 	struct ath11k *ar = arvif->ar;
+ 	struct ath11k_base *ab = ar->ab;
+-	const u8 *addr = arvif->bssid;
+-	int i, ret, first_errno = 0;
++	const u8 *addr = arvif->vif->addr;
++	struct ieee80211_key_conf *key = NULL;
+ 	struct ath11k_peer *peer;
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
+ 
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath11k_peer_find(ab, arvif->vdev_id, addr);
++	if (!peer) {
++		spin_unlock_bh(&ab->base_lock);
++		return -ENOENT;
++	}
++
++	if (peer->mcast_keyidx < ARRAY_SIZE(peer->keys)) {
++		key = peer->keys[peer->mcast_keyidx];
++		if (key && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++			key = NULL;
++	}
+ 	spin_unlock_bh(&ab->base_lock);
+ 
+-	if (!peer)
+-		return -ENOENT;
++	if (!key)
++		return 0;
+ 
+-	for (i = 0; i < ARRAY_SIZE(peer->keys); i++) {
+-		struct ieee80211_key_conf *key = peer->keys[i];
++	ret = ath11k_install_key(arvif, key, SET_KEY, addr, WMI_KEY_GROUP);
++	if (ret < 0)
++		ath11k_warn(ab, "failed to set group key of idx %d for vdev %d: %d\n",
++			    key->keyidx, arvif->vdev_id, ret);
++
++	return ret;
++}
++
++static int ath11k_mac_clear_pending_gtks(struct ath11k_vif *arvif)
++{
++	struct ath11k *ar = arvif->ar;
++	struct ath11k_base *ab = ar->ab;
++	const u8 *addr = arvif->vif->addr;
++	struct ath11k_peer *peer;
++	bool has_group_key = false;
++	int i, ret, first_errno = 0;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (arvif->vif->type != NL80211_IFTYPE_AP || !arvif->gtk_clear_pending)
++		return 0;
++
++	spin_lock_bh(&ab->base_lock);
++	peer = ath11k_peer_find(ab, arvif->vdev_id, addr);
++	if (peer) {
++		for (i = 0; i < ARRAY_SIZE(peer->keys); i++) {
++			if (peer->keys[i] &&
++			    !(peer->keys[i]->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
++				has_group_key = true;
++				break;
++			}
++		}
++	}
++	spin_unlock_bh(&ab->base_lock);
+ 
+-		if (!key || (key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
++	if (!peer) {
++		arvif->gtk_clear_pending = 0;
++		arvif->reinstall_group_keys = false;
++		return 0;
++	}
++
++	if (has_group_key)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(arvif->gtk_clear_keylen); i++) {
++		struct ieee80211_key_conf key = {
++			.cipher = arvif->gtk_clear_cipher[i],
++			.keyidx = i,
++			.keylen = arvif->gtk_clear_keylen[i],
++		};
++
++		if (!(arvif->gtk_clear_pending & BIT(i)))
+ 			continue;
+ 
+-		ret = ath11k_install_key(arvif, key, SET_KEY, addr,
++		ret = ath11k_install_key(arvif, &key, DISABLE_KEY, addr,
+ 					 WMI_KEY_GROUP);
+-		if (ret < 0 && first_errno == 0)
+-			first_errno = ret;
+-
+-		if (ret < 0)
+-			ath11k_warn(ab, "failed to set group key of idx %d for vdev %d: %d\n",
++		if (ret) {
++			ath11k_warn(ab, "failed to clear group key of idx %d for vdev %d: %d\n",
+ 				    i, arvif->vdev_id, ret);
++			if (!first_errno)
++				first_errno = ret;
++			continue;
++		}
++
++		arvif->gtk_clear_pending &= ~BIT(i);
+ 	}
+ 
++	if (!arvif->gtk_clear_pending)
++		arvif->reinstall_group_keys = false;
++
+ 	return first_errno;
+ }
+ 
+@@ -4550,7 +4624,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	struct ath11k_peer *peer;
+ 	struct ath11k_sta *arsta;
+ 	bool is_ap_with_no_sta;
+-	bool keep_ptk, peer_authorized;
++	bool keep_ptk, keep_gtk, peer_authorized;
+ 	const u8 *peer_addr;
+ 	int ret = 0;
+ 	u32 flags = 0;
+@@ -4667,6 +4741,22 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		    key->cipher == WLAN_CIPHER_SUITE_GCMP ||
+ 		    key->cipher == WLAN_CIPHER_SUITE_GCMP_256);
+ 
++	/* Defer clearing AP group keys even when no stations are associated
++	 * so an idle GTK rekey overwrites the slot in place instead of sending
++	 * DISABLE_KEY followed immediately by SET_KEY. If all group keys are
++	 * removed for a Secure-to-Open transition without a vdev restart, the
++	 * deferred clears are flushed once an open beacon is configured or
++	 * before the first station associates.
++	 */
++	keep_gtk = !sta && vif->type == NL80211_IFTYPE_AP &&
++		   flags == WMI_KEY_GROUP && cmd == DISABLE_KEY &&
++		   !test_bit(ATH11K_FLAG_RAW_MODE, &ab->dev_flags) &&
++		   (key->cipher == WLAN_CIPHER_SUITE_TKIP ||
++		    key->cipher == WLAN_CIPHER_SUITE_CCMP ||
++		    key->cipher == WLAN_CIPHER_SUITE_CCMP_256 ||
++		    key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++		    key->cipher == WLAN_CIPHER_SUITE_GCMP_256);
++
+ 	/* An Extended Key ID switch must not leave the old slot behind. */
+ 	if (sta && flags == WMI_KEY_PAIRWISE && cmd == SET_KEY) {
+ 		arsta = ath11k_sta_to_arsta(sta);
+@@ -4678,7 +4768,7 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		}
+ 	}
+ 
+-	if (!keep_ptk &&
++	if (!keep_ptk && !keep_gtk &&
+ 	    (flags == WMI_KEY_PAIRWISE || cmd == SET_KEY || is_ap_with_no_sta)) {
+ 		ret = ath11k_install_key(arvif, key, cmd, peer_addr, flags);
+ 		if (ret) {
+@@ -4697,6 +4787,16 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			arvif->reinstall_group_keys = true;
+ 	}
+ 
++	if (!sta && vif->type == NL80211_IFTYPE_AP && flags == WMI_KEY_GROUP) {
++		if (keep_gtk) {
++			arvif->gtk_clear_pending |= BIT(key->keyidx);
++			arvif->gtk_clear_keylen[key->keyidx] = key->keylen;
++			arvif->gtk_clear_cipher[key->keyidx] = key->cipher;
++		} else if (cmd == SET_KEY || is_ap_with_no_sta) {
++			arvif->gtk_clear_pending &= ~BIT(key->keyidx);
++		}
++	}
++
+ 	spin_lock_bh(&ab->base_lock);
+ 	peer = ath11k_peer_find(ab, arvif->vdev_id, peer_addr);
+ 	if (peer && cmd == SET_KEY) {
+@@ -4710,10 +4810,13 @@ static int ath11k_mac_op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		}
+ 	} else if (peer && cmd == DISABLE_KEY) {
+ 		peer->keys[key->keyidx] = NULL;
+-		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE)
+-			peer->ucast_keyidx = 0;
+-		else
+-			peer->mcast_keyidx = 0;
++		if (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
++			if (peer->ucast_keyidx == key->keyidx)
++				peer->ucast_keyidx = 0;
++		} else {
++			if (peer->mcast_keyidx == key->keyidx)
++				peer->mcast_keyidx = 0;
++		}
+ 	} else if (!peer)
+ 		/* impossible unless FW goes crazy */
+ 		ath11k_warn(ab, "peer %pM disappeared!\n", peer_addr);
+@@ -9938,6 +10041,12 @@ static int ath11k_mac_station_add(struct ath11k *ar,
+ 		goto exit;
+ 	}
+ 
++	if (arvif->num_stations == 1 && arvif->gtk_clear_pending) {
++		ret = ath11k_mac_clear_pending_gtks(arvif);
++		if (ret)
++			goto dec_num_station;
++	}
++
+ 	/* Driver allows the DEL KEY followed by SET KEY sequence for
+ 	 * group keys for only when there is no clients associated, if at
+ 	 * all firmware has entered the race during that window,
