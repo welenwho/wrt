@@ -1,0 +1,6 @@
+#!/bin/sh
+
+[ "$(board_name)" = "jdcloud,re-ss-01" ] || exit 0
+
+# Load after the package default in 11-nf-conntrack.conf and before /etc/sysctl.conf.
+printf '%s\n' 'net.netfilter.nf_conntrack_max=32768' > /etc/sysctl.d/12-ss01-conntrack.conf
