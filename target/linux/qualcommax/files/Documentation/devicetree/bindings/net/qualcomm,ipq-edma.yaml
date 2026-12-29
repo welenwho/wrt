@@ -73,6 +73,7 @@ properties:
 
   rx-ring-size:
     $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [64, 128, 256, 512, 1024, 2048, 4096, 8192]
     description: |
       Receive fill and descriptor ring length. Must be a power of two
       between 64 and 8192. Absent means the driver default of 2048.
@@ -80,6 +81,7 @@ properties:
 
   tx-ring-size:
     $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [64, 128, 256, 512, 1024, 2048, 4096, 8192]
     description: |
       Transmit descriptor and completion ring length. Must be a power of
       two between 64 and 8192. Absent means the driver default of 128.
