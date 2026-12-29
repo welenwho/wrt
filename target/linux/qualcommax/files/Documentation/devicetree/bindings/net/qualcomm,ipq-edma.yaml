@@ -65,6 +65,13 @@ properties:
     items:
       - const: edma_rst
 
+  nvmem-cells:
+    maxItems: 1
+
+  nvmem-cell-names:
+    items:
+      - const: mac-address
+
   qcom,disable-tso:
     type: boolean
     description: |
@@ -76,7 +83,7 @@ properties:
     enum: [64, 128, 256, 512, 1024, 2048, 4096, 8192]
     description: |
       Receive fill and descriptor ring length. Must be a power of two
-      between 64 and 8192. Absent means the driver default of 2048.
+      between 64 and 8192. Absent means the driver default of 512.
       A fill ring pins one page per entry, so a 512 MB board can set 512.
 
   tx-ring-size:
