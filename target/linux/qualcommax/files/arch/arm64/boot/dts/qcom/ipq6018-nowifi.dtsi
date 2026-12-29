@@ -2,6 +2,8 @@
 
 #include "ipq6018.dtsi"
 
+#define IPQ_Q6_NOWIFI
+
 &q6_region {
 	reg = <0x0 0x4ab00000 0x0 0x800000>;
 };

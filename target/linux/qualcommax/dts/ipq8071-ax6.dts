@@ -34,6 +34,7 @@
 	};
 };
 
+#ifndef IPQ_Q6_NOWIFI
 &q6_region {
 	/* 512 MB board. The SoC default reserves 64 MB for a 1 GB layout.
 	 * 55 MB is the size this board used before that default was applied.
@@ -42,6 +43,7 @@
 	 */
 	reg = <0x0 0x4b000000 0x0 0x3700000>;
 };
+#endif
 
 &edma {
 	/* 512 MB board: the fill ring pins a page per descriptor, so the
