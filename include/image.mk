@@ -373,7 +373,7 @@ opkg_target = \
 		-f $(mkfs_cur_target_dir).conf
 
 apk_target = \
-	$(call apk,$(mkfs_cur_target_dir)) --no-scripts \
+	$(call apk,$(mkfs_cur_target_dir)) \
 		--repositories-file /dev/null --repository file://$(PACKAGE_DIR_ALL)/packages.adb
 
 
@@ -382,9 +382,12 @@ ifneq ($(CONFIG_USE_APK),)
 	rm -rf $(mkfs_cur_target_dir)
 	$(CP) $(TARGET_DIR_ORIG) $(mkfs_cur_target_dir)
 	$(if $(mkfs_packages_remove), \
-		-$(apk_target) del $(mkfs_packages_remove))
+		installed="$$($(apk_target) info)" || exit 1; \
+		remove="$$(printf '%s\n' "$$installed" | grep -xF $(foreach pkg,$(mkfs_packages_remove),-e '$(pkg)'))" \
+			|| [ "$$?" -eq 1 ] || exit 1; \
+		[ -z "$$remove" ] || $(apk_target) del --no-scripts $$remove)
 	$(if $(mkfs_packages_add), \
-		$(apk_target) add $(mkfs_packages_add))
+		$(apk_target) add --no-scripts $(mkfs_packages_add))
 else
 	rm -rf $(mkfs_cur_target_dir) $(mkfs_cur_target_dir).opkg
 	$(CP) $(TARGET_DIR_ORIG) $(mkfs_cur_target_dir)
