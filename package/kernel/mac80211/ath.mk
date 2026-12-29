@@ -132,7 +132,7 @@ define KernelPackage/ath/config
   if PACKAGE_kmod-ath || PACKAGE_kmod-ath11k
 	config PACKAGE_ATH_SPECTRAL
 		bool "Atheros spectral scan support"
-		depends on PACKAGE_ATH_DEBUG
+		depends on PACKAGE_ATH_DEBUG && PACKAGE_MAC80211_DEBUGFS
 		select KERNEL_RELAY
 		help
 		  Say Y to enable access to the FFT/spectral data via debugfs.
