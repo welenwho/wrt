@@ -2,6 +2,12 @@
 
 #include "ipq6018.dtsi"
 
+#define IPQ_Q6_NOWIFI
+
+&q6v5_wcss {
+	status = "disabled";
+};
+
 &q6_region {
 	reg = <0x0 0x4ab00000 0x0 0x1000000>;
 };
