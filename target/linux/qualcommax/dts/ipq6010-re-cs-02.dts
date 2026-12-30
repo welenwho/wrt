@@ -44,6 +44,7 @@
 	};
 };
 
+#ifndef IPQ_Q6_NOWIFI
 &pcie0 {
 	status = "okay";
 	perst-gpios = <&tlmm 53 GPIO_ACTIVE_LOW>;
@@ -58,6 +59,7 @@
 		};
 	};
 };
+#endif
 
 &mdio {
 	qca8081: ethernet-phy@12 {
@@ -146,7 +148,9 @@
 	status = "okay";
 };
 
+#ifndef IPQ_Q6_NOWIFI
 &wifi {
 	status = "okay";
 	qcom,calibration-variant = "JDC-RE-CS-02";
 };
+#endif

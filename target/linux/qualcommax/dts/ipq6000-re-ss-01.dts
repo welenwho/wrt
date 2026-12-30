@@ -230,7 +230,9 @@
 	rx-ring-size = <512>;
 };
 
+#ifndef IPQ_Q6_NOWIFI
 &wifi {
 	status = "okay";
 	qcom,calibration-variant = "JDC-RE-SS-01";
 };
+#endif
